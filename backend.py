@@ -1,21 +1,24 @@
 # ═══════════════════════════════════════════════════════════════
-#  ATLAS-TDI  —  FASTAPI BACKEND
+#  ATLAS-TDI  —  FASTAPI BACKEND  (Supabase REST API)
 #  Team Code Crafters | Eclipse Hackathon — GDG JSSATEB
 #
 #  HOW TO RUN:
-#    pip install fastapi uvicorn scikit-learn numpy pandas
+#    pip install fastapi uvicorn scikit-learn numpy pandas supabase python-dotenv
 #    python backend.py
 # ═══════════════════════════════════════════════════════════════
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-import os
+import os, json
 from pydantic import BaseModel
 from typing import Optional
 from urllib.parse import unquote
-import sqlite3, json
-from datetime import datetime
+from datetime import datetime, timezone
+from dotenv import load_dotenv
+from supabase import create_client, Client
+
+load_dotenv()
 
 from ml_engine import (
     train_models,
@@ -27,7 +30,7 @@ from ml_engine import (
 )
 
 # ── APP ───────────────────────────────────────────────────────────
-app = FastAPI(title="ATLAS-TDI Defense API", version="1.0.0")
+app = FastAPI(title="ATLAS-TDI Defense API", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -47,159 +50,138 @@ DEVICE_META = {
     "Secure Command Hub":          {"id": "DEV-006", "role": "HUB",     "location": "HQ BUILDING"},
 }
 
+# ── SUPABASE CLIENT ───────────────────────────────────────────────
+SUPABASE_URL = os.getenv("SUPABASE_URL", "")
+SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_KEY") or os.getenv("SUPABASE_ANON_KEY", "")
+
+if not SUPABASE_URL or not SUPABASE_KEY:
+    raise RuntimeError("SUPABASE_URL and SUPABASE_SERVICE_KEY (or SUPABASE_ANON_KEY) must be set in .env")
+
+sb: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+
 # ── TRAIN ML MODELS ONCE ─────────────────────────────────────────
-print("🔧 Training Isolation Forest models...")
+print("[INFO] Training Isolation Forest models...")
 ML_MODELS, ML_SCALERS, ML_DATA_STORE, ML_DATA_INFO = train_models()
-print("✅ ML models ready")
+print("[INFO] ML models ready")
 
 # ── IN-MEMORY STATE ──────────────────────────────────────────────
 CURRENT_SCORES: dict = {d: 90 for d in DEVICE_PROFILES}
 HISTORY_SCORES: dict = {d: []  for d in DEVICE_PROFILES}
 CYCLE_COUNT:    int  = 0
 
-# ── DATABASE ─────────────────────────────────────────────────────
+# ── HELPERS ───────────────────────────────────────────────────────
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
-def get_db():
-    return sqlite3.connect("atlas_defense.db", check_same_thread=False)
+# ── DATABASE FUNCTIONS (via Supabase REST) ────────────────────────
 
-def init_db():
-    conn = get_db()
-    c    = conn.cursor()
+def db_ensure_devices():
+    """Upsert all 6 default devices so they always exist."""
+    for name, meta in DEVICE_META.items():
+        sb.table("devices").upsert({
+            "id":          meta["id"],
+            "name":        name,
+            "type":        meta["role"],
+            "role":        meta["role"],
+            "location":    meta["location"],
+            "trust_score": 90,
+            "status":      "TRUSTED",
+            "last_updated": now_iso(),
+        }, on_conflict="name").execute()
 
-    c.execute("""CREATE TABLE IF NOT EXISTS devices (
-        id           INTEGER PRIMARY KEY AUTOINCREMENT,
-        name         TEXT UNIQUE,
-        role         TEXT,
-        location     TEXT,
-        trust_score  INTEGER DEFAULT 90,
-        status       TEXT    DEFAULT 'TRUSTED',
-        last_updated TEXT
-    )""")
-
-    c.execute("""CREATE TABLE IF NOT EXISTS alerts (
-        id            INTEGER PRIMARY KEY AUTOINCREMENT,
-        device_name   TEXT,
-        threat        TEXT,
-        drift_type    TEXT,
-        detail        TEXT,
-        severity      TEXT,
-        score         INTEGER,
-        anomaly_score REAL,
-        cusum_value   REAL,
-        shap_json     TEXT,
-        timestamp     TEXT
-    )""")
-
-    c.execute("""CREATE TABLE IF NOT EXISTS score_history (
-        id            INTEGER PRIMARY KEY AUTOINCREMENT,
-        device_name   TEXT,
-        trust_score   INTEGER,
-        anomaly_score REAL,
-        ml_verdict    TEXT,
-        timestamp     TEXT
-    )""")
-
-    conn.commit()
-
-    c.execute("SELECT COUNT(*) FROM devices")
-    if c.fetchone()[0] == 0:
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        for name, meta in DEVICE_META.items():
-            c.execute(
-                "INSERT INTO devices (name,role,location,trust_score,status,last_updated) VALUES (?,?,?,90,'TRUSTED',?)",
-                (name, meta["role"], meta["location"], now)
-            )
-        conn.commit()
-    conn.close()
-
-def db_update_device(name, score, status):
-    conn = get_db()
-    now  = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute("UPDATE devices SET trust_score=?,status=?,last_updated=? WHERE name=?",
-                 (score, status, now, name))
-    conn.commit()
-    conn.close()
+def db_update_device(name: str, score: int, status: str):
+    sb.table("devices").update({
+        "trust_score": score,
+        "status":      status,
+        "last_updated": now_iso(),
+    }).eq("name", name).execute()
 
 def db_add_device(name: str, role: str, location: str):
-    """Insert a new device. Raises HTTPException if name already exists."""
-    conn = get_db()
-    cur  = conn.execute("SELECT 1 FROM devices WHERE name = ?", (name.strip(),))
-    if cur.fetchone() is not None:
-        conn.close()
+    res = sb.table("devices").select("id").eq("name", name.strip()).execute()
+    if res.data:
         raise HTTPException(status_code=409, detail=f"Device already exists: {name}")
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute(
-        "INSERT INTO devices (name, role, location, trust_score, status, last_updated) VALUES (?, ?, ?, 90, 'TRUSTED', ?)",
-        (name.strip(), role, location.strip(), now),
-    )
-    conn.commit()
-    conn.close()
+    count_res = sb.table("devices").select("id", count="exact").execute()
+    count = count_res.count or 0
+    dev_id = f"DEV-{(count + 1):03d}"
+    sb.table("devices").insert({
+        "id":          dev_id,
+        "name":        name.strip(),
+        "type":        role,
+        "role":        role,
+        "location":    location.strip(),
+        "trust_score": 90,
+        "status":      "TRUSTED",
+        "last_updated": now_iso(),
+    }).execute()
 
 def db_save_alert(name, threat, drift, detail, severity, score, a_score, cusum, shap):
-    conn = get_db()
-    now  = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute(
-        """INSERT INTO alerts
-           (device_name,threat,drift_type,detail,severity,score,
-            anomaly_score,cusum_value,shap_json,timestamp)
-           VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        (name, threat, drift, detail, severity, score,
-         round(float(a_score), 4), round(float(cusum), 3),
-         json.dumps(shap), now)
-    )
-    conn.commit()
-    conn.close()
+    sb.table("alerts").insert({
+        "device_name":  name,
+        "threat":       threat,
+        "drift_type":   drift,
+        "detail":       detail,
+        "severity":     severity,
+        "score":        score,
+        "anomaly_score": round(float(a_score), 4),
+        "cusum_value":  round(float(cusum), 3),
+        "shap_json":    shap,
+        "timestamp":    now_iso(),
+    }).execute()
 
-def db_save_history(name, score, a_score, verdict):
-    conn = get_db()
-    now  = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute(
-        """INSERT INTO score_history
-           (device_name,trust_score,anomaly_score,ml_verdict,timestamp)
-           VALUES (?,?,?,?,?)""",
-        (name, score, round(float(a_score), 4), verdict, now)
-    )
-    conn.commit()
-    conn.close()
+def db_save_history(name: str, score: int, a_score: float, verdict: str):
+    sb.table("score_history").insert({
+        "device_name":  name,
+        "trust_score":  score,
+        "anomaly_score": round(float(a_score), 4),
+        "ml_verdict":   verdict,
+        "timestamp":    now_iso(),
+    }).execute()
 
 def db_get_devices():
-    conn  = get_db()
-    rows  = conn.execute("SELECT * FROM devices").fetchall()
-    conn.close()
-    return rows
+    res = sb.table("devices")\
+            .select("id, name, role, location, trust_score, status, last_updated")\
+            .order("id")\
+            .execute()
+    return res.data or []
 
-def db_get_alerts(limit=20):
-    conn  = get_db()
-    rows  = conn.execute(
-        "SELECT * FROM alerts ORDER BY timestamp DESC LIMIT ?", (limit,)
-    ).fetchall()
-    conn.close()
-    return rows
+def db_get_alerts(limit: int = 20):
+    res = sb.table("alerts")\
+            .select("id, device_name, threat, drift_type, detail, severity, score, anomaly_score, cusum_value, shap_json, timestamp")\
+            .order("timestamp", desc=True)\
+            .limit(limit)\
+            .execute()
+    return res.data or []
 
-def db_get_history(device_name):
-    conn  = get_db()
-    rows  = conn.execute("""
-        SELECT trust_score, anomaly_score, ml_verdict, timestamp
-        FROM score_history WHERE device_name=?
-        ORDER BY timestamp ASC LIMIT 40
-    """, (device_name,)).fetchall()
-    conn.close()
-    return rows
+def db_get_history(device_name: str):
+    res = sb.table("score_history")\
+            .select("trust_score, anomaly_score, ml_verdict, timestamp")\
+            .eq("device_name", device_name)\
+            .order("timestamp")\
+            .limit(40)\
+            .execute()
+    return res.data or []
 
 def db_delete_device(device_name: str):
-    """Remove device from DB and its alerts/history. Also clears in-memory score state."""
-    conn = get_db()
-    conn.execute("DELETE FROM devices WHERE name = ?", (device_name,))
-    conn.execute("DELETE FROM alerts WHERE device_name = ?", (device_name,))
-    conn.execute("DELETE FROM score_history WHERE device_name = ?", (device_name,))
-    conn.commit()
-    conn.close()
-    # Keep in-memory state in sync (remove from CURRENT_SCORES / HISTORY_SCORES if present)
+    sb.table("score_history").delete().eq("device_name", device_name).execute()
+    sb.table("alerts").delete().eq("device_name", device_name).execute()
+    sb.table("devices").delete().eq("name", device_name).execute()
     global CURRENT_SCORES, HISTORY_SCORES
     CURRENT_SCORES.pop(device_name, None)
     HISTORY_SCORES.pop(device_name, None)
 
-init_db()
+def db_reset_all():
+    sb.table("alerts").delete().neq("id", 0).execute()
+    sb.table("score_history").delete().neq("id", 0).execute()
+    sb.table("devices").update({
+        "trust_score": 90,
+        "status": "TRUSTED",
+        "last_updated": now_iso(),
+    }).neq("id", "").execute()
+
+# Ensure devices exist on startup
+print("[INFO] Connecting to Supabase...")
+db_ensure_devices()
+print("[INFO] Supabase database ready")
 
 # ── REQUEST MODELS ────────────────────────────────────────────────
 class CycleRequest(BaseModel):
@@ -215,16 +197,15 @@ class AddDeviceRequest(BaseModel):
 
 @app.get("/api/status")
 def api_status():
-    """API health/status (for checks)."""
     return {
         "system":    "ATLAS-TDI",
         "status":    "OPERATIONAL",
         "ml_engine": "Isolation Forest + CUSUM",
+        "db":        "Supabase / PostgreSQL",
         "devices":   len(DEVICE_PROFILES),
     }
 
 def _dashboard_path():
-    """Resolve path to index.html (script dir or cwd)."""
     for base in [os.path.dirname(os.path.abspath(__file__)), os.getcwd()]:
         p = os.path.join(base, "index.html")
         if os.path.isfile(p):
@@ -234,101 +215,104 @@ def _dashboard_path():
 @app.get("/")
 @app.get("/index.html")
 def serve_dashboard():
-    """Serve the dashboard UI so one server runs everything."""
     path = _dashboard_path()
     if not path:
-        return {"error": "index.html not found", "cwd": os.getcwd(), "system": "ATLAS-TDI"}
+        return {"system": "ATLAS-TDI", "db": "Supabase"}
     return FileResponse(path, media_type="text/html")
 
 @app.get("/api/devices")
 def get_devices():
-    devices = []
-    for r in db_get_devices():
-        meta = DEVICE_META.get(r[1], {})
-        devices.append({
-            "id":           meta.get("id", f"DEV-{r[0]:03d}"),
-            "name":         r[1],
-            "role":         r[2],
-            "location":     r[3],
-            "trust_score":  r[4],
-            "status":       r[5],
-            "last_updated": r[6],
-        })
-    return devices
+    rows = db_get_devices()
+    return [
+        {
+            "id":           r.get("id", ""),
+            "name":         r.get("name", ""),
+            "role":         r.get("role") or "SENSOR",
+            "location":     r.get("location") or "UNKNOWN",
+            "trust_score":  r.get("trust_score", 90),
+            "status":       r.get("status", "TRUSTED"),
+            "last_updated": r.get("last_updated", ""),
+        }
+        for r in rows
+    ]
 
 @app.post("/api/devices")
 def add_device(req: AddDeviceRequest):
-    """Add a new device to the Trust Matrix."""
     if not req.name or not req.name.strip():
         raise HTTPException(status_code=400, detail="Device name is required")
     if not req.location or not req.location.strip():
         raise HTTPException(status_code=400, detail="Location is required")
     db_add_device(req.name, req.role or "SENSOR", req.location)
-    return {"status": "created", "device": {"name": req.name.strip(), "role": req.role, "location": req.location.strip()}}
+    return {"status": "created", "device": {
+        "name": req.name.strip(), "role": req.role, "location": req.location.strip()
+    }}
 
 @app.get("/api/devices/list")
 def get_device_list():
-    conn  = get_db()
-    rows  = conn.execute("SELECT name FROM devices").fetchall()
-    conn.close()
-    return [r[0] for r in rows]
+    res = sb.table("devices").select("name").order("id").execute()
+    return [r["name"] for r in (res.data or [])]
 
 @app.delete("/api/devices/{device_name:path}")
 def delete_device(device_name: str):
-    """Delete a device from the Trust Matrix (DB + in-memory state)."""
     device_name = unquote(device_name).rstrip("/")
-    conn = get_db()
-    cur  = conn.execute("SELECT 1 FROM devices WHERE name = ?", (device_name,))
-    if cur.fetchone() is None:
-        conn.close()
+    res = sb.table("devices").select("name").eq("name", device_name).execute()
+    if not res.data:
         raise HTTPException(status_code=404, detail=f"Device not found: {device_name}")
-    conn.close()
     db_delete_device(device_name)
     return {"status": "deleted", "device": device_name}
 
 @app.get("/api/alerts")
 def get_alerts(limit: int = 20):
-    alerts = []
-    for r in db_get_alerts(limit):
-        alerts.append({
-            "id":           r[0],
-            "device_name":  r[1],
-            "threat":       r[2],
-            "drift_type":   r[3],
-            "detail":       r[4],
-            "severity":     r[5],
-            "score":        r[6],
-            "anomaly_score":r[7],
-            "cusum_value":  r[8],
-            "shap":         json.loads(r[9]) if r[9] else {},
-            "timestamp":    r[10],
+    rows = db_get_alerts(limit)
+    result = []
+    for r in rows:
+        shap_val = r.get("shap_json") or {}
+        if isinstance(shap_val, str):
+            try:
+                shap_val = json.loads(shap_val)
+            except Exception:
+                shap_val = {}
+        result.append({
+            "id":           r.get("id"),
+            "device_name":  r.get("device_name"),
+            "threat":       r.get("threat"),
+            "drift_type":   r.get("drift_type"),
+            "detail":       r.get("detail"),
+            "severity":     r.get("severity"),
+            "score":        r.get("score"),
+            "anomaly_score":r.get("anomaly_score"),
+            "cusum_value":  r.get("cusum_value"),
+            "shap":         shap_val,
+            "timestamp":    r.get("timestamp"),
         })
-    return alerts
+    return result
 
 @app.get("/api/history/{device_name}")
 def get_history(device_name: str):
     return [
-        {"trust_score": r[0], "anomaly_score": r[1],
-         "ml_verdict":  r[2], "timestamp":     r[3]}
+        {
+            "trust_score":  r.get("trust_score"),
+            "anomaly_score":r.get("anomaly_score"),
+            "ml_verdict":   r.get("ml_verdict"),
+            "timestamp":    r.get("timestamp"),
+        }
         for r in db_get_history(device_name)
     ]
 
 @app.get("/api/stats")
 def get_stats():
-    conn     = get_db()
-    devices  = conn.execute("SELECT trust_score FROM devices").fetchall()
-    alerts   = conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
-    critical = conn.execute("SELECT COUNT(*) FROM alerts WHERE severity='CRITICAL'").fetchone()[0]
-    conn.close()
-    scores  = [d[0] for d in devices]
-    avg     = round(sum(scores) / len(scores), 1) if scores else 0
+    dev_res = sb.table("devices").select("trust_score").execute()
+    scores  = [r["trust_score"] for r in (dev_res.data or [])]
+    al_res  = sb.table("alerts").select("id", count="exact").execute()
+    cr_res  = sb.table("alerts").select("id", count="exact").eq("severity", "CRITICAL").execute()
+    avg = round(sum(scores) / len(scores), 1) if scores else 0
     return {
         "total_devices":   len(scores),
         "trusted_devices": sum(1 for s in scores if s >= 80),
         "at_risk_devices": sum(1 for s in scores if s < 40),
         "avg_trust_score": avg,
-        "total_alerts":    alerts,
-        "critical_alerts": critical,
+        "total_alerts":    al_res.count or 0,
+        "critical_alerts": cr_res.count or 0,
         "cycles_run":      CYCLE_COUNT,
         "ml_model":        "Isolation Forest",
         "drift_detection": "CUSUM",
@@ -345,25 +329,14 @@ def get_normal_ranges():
 
 @app.post("/api/cycle")
 def run_monitoring_cycle(req: CycleRequest):
-    """
-    Run one ML monitoring cycle.
-
-    Option A — Normal:  { "attack_device": null, "manual_params": null }
-    Option B — Attack:  { "attack_device": "Border Surveillance Camera" }
-    Option C — Manual:  { "manual_params": { "Border Surveillance Camera":
-                            { "packet_rate": 9000, "syn_count": 800 } } }
-    """
     global CURRENT_SCORES, HISTORY_SCORES, CYCLE_COUNT
 
     CYCLE_COUNT += 1
 
     try:
         results = run_cycle(
-            ML_MODELS,
-            ML_SCALERS,
-            ML_DATA_STORE,
-            CURRENT_SCORES,
-            HISTORY_SCORES,
+            ML_MODELS, ML_SCALERS, ML_DATA_STORE,
+            CURRENT_SCORES, HISTORY_SCORES,
             req.attack_device,
             req.manual_params or {},
         )
@@ -372,16 +345,12 @@ def run_monitoring_cycle(req: CycleRequest):
 
     for r in results:
         device = r["device"]
-
-        # Update in-memory scores
         CURRENT_SCORES[device] = r["trust_score"]
         HISTORY_SCORES.setdefault(device, []).append(r["trust_score"])
 
-        # Persist to database
         db_update_device(device, r["trust_score"], r["band"])
         db_save_history(device, r["trust_score"], r["anomaly_score"], r["ml_verdict"])
 
-        # Save alert if anomaly or drift detected
         if r.get("is_anomaly") or r.get("cusum_drift"):
             db_save_alert(
                 device,
@@ -400,13 +369,7 @@ def run_monitoring_cycle(req: CycleRequest):
 @app.post("/api/reset")
 def reset_system():
     global CURRENT_SCORES, HISTORY_SCORES, CYCLE_COUNT
-    conn = get_db()
-    now  = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute("UPDATE devices SET trust_score=90,status='TRUSTED',last_updated=?", (now,))
-    conn.execute("DELETE FROM alerts")
-    conn.execute("DELETE FROM score_history")
-    conn.commit()
-    conn.close()
+    db_reset_all()
     CURRENT_SCORES = {d: 90 for d in DEVICE_PROFILES}
     HISTORY_SCORES = {d: []  for d in DEVICE_PROFILES}
     CYCLE_COUNT    = 0
@@ -415,7 +378,5 @@ def reset_system():
 # ── RUN ───────────────────────────────────────────────────────────
 if __name__ == "__main__":
     import uvicorn
-    print("🛡️  ATLAS-TDI Defense API starting...")
-    print("📡  API: http://localhost:8000")
-    print("📖  Docs: http://localhost:8000/docs")
+    print("[INFO] ATLAS-TDI Defense API starting on http://localhost:8000")
     uvicorn.run("backend:app", host="0.0.0.0", port=8000, reload=False)

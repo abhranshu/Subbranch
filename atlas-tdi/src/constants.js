@@ -1,4 +1,5 @@
-export const API = "http://localhost:8000";
+// Production backend on Render · local dev falls back to localhost
+export const API = import.meta.env.VITE_API_URL || "https://subbranch.onrender.com";
 
 export const DEVICE_ICONS = {
   "Border Surveillance Camera": { icon: "📷", bg: "#E3F2FD", color: "#1565C0" },
