@@ -1,0 +1,5 @@
+/* App-level overrides and cleanup — all theming is in index.css */
+#root {
+  min-height: 100vh;
+  background: var(--bg-base);
+}
